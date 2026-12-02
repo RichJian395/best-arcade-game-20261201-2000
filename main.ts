@@ -9,13 +9,117 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, GAME_PATH_MAX_BYTES, INDEX_HTML_MAX_BYTES, type DossierCaps } from './vendor/makefun-game.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// ---- pre-flight: prove the game before handing it in ----
+// The dossier gate never runs the game, so a hand-in that cannot clear a wave,
+// or whose first load logs a console error, would still be handed in. main.ts
+// refuses those before it writes anything: it plays the game's own world module
+// headlessly on a fixed seed, and it checks the page's first load stays silent
+// (a favicon is declared, so the browser never asks for /favicon.ico and logs
+// a 404; every script the page names is a file under game/).
+const PREFLIGHT_SEED = 7;
+const PREFLIGHT_SECONDS = 90;
+const PREFLIGHT_MIN_WAVE = 2;
+
+/** The autopilot's steering for one world state: chase the nearest shard, else dodge the nearest rock. */
+function autopilotInput(state: {
+  ship: { x: number; y: number };
+  shards: { x: number; y: number }[];
+  rocks: { x: number; y: number }[];
+}): { left: boolean; right: boolean; up: boolean; down: boolean; fire: boolean; mouseX: null; mouseY: null; mouseActive: boolean; viewW: number; viewH: number } {
+  const ship = state.ship;
+  let target: { x: number; y: number } | null = null;
+  let targetScore = Infinity;
+  for (const shard of state.shards) {
+    const d = Math.abs(shard.x - ship.x) + Math.abs(shard.y - ship.y);
+    if (d < targetScore) {
+      targetScore = d;
+      target = shard;
+    }
+  }
+  if (target === null) {
+    let danger: { x: number; y: number } | null = null;
+    let dangerScore = Infinity;
+    for (const rock of state.rocks) {
+      if (rock.y < ship.y && rock.y > ship.y - 260) {
+        const d = Math.abs(rock.x - ship.x);
+        if (d < dangerScore) {
+          dangerScore = d;
+          danger = rock;
+        }
+      }
+    }
+    if (danger !== null) target = { x: danger.x > ship.x ? ship.x - 120 : ship.x + 120, y: ship.y };
+  }
+  const input = { left: false, right: false, up: false, down: false, fire: true, mouseX: null, mouseY: null, mouseActive: false, viewW: 960, viewH: 640 };
+  if (target !== null) {
+    if (target.x < ship.x - 8) input.left = true;
+    else if (target.x > ship.x + 8) input.right = true;
+    if (target.y < ship.y - 120) input.up = true;
+    else if (target.y > ship.y + 40) input.down = true;
+  }
+  return input;
+}
+
+/** Every reason this entry must not be handed in; empty when it is fit to hand in. */
+async function preflight(here: string): Promise<string[]> {
+  const problems: string[] = [];
+  const indexPath = join(here, 'game', 'index.html');
+  let index = '';
+  try {
+    index = readFileSync(indexPath, 'utf8');
+  } catch {
+    return ['game/index.html cannot be read'];
+  }
+  if (!/rel=["']icon["']/.test(index)) {
+    problems.push('game/index.html declares no favicon: a browser asks for /favicon.ico on load and logs a 404 console error');
+  }
+  for (const match of index.matchAll(/<script[^>]+src=["']([^"']+)["']/g)) {
+    const src = match[1]!;
+    if (src.startsWith('data:')) continue;
+    if (src.startsWith('http:') || src.startsWith('https:') || src.startsWith('//')) {
+      problems.push(`game/index.html loads ${src} over the network`);
+      continue;
+    }
+    const target = resolve(join(here, 'game'), src.startsWith('/') ? src.slice(1) : src);
+    if (!existsSync(target)) problems.push(`game/index.html loads ${src}, which is not a file under game/`);
+  }
+  try {
+    const world = (await import('./game/src/world.js')) as {
+      createWorld: (random: () => number) => { over: boolean; wave: number; score: number };
+      resetWorld: (state: unknown, random: () => number) => void;
+      stepWorld: (state: unknown, input: unknown, dt: number) => string[];
+    };
+    const { createRandom } = (await import('./game/src/random.js')) as { createRandom: (seed: number) => () => number };
+    const { STEP } = (await import('./game/src/config.js')) as { STEP: number };
+    const state = world.createWorld(createRandom(PREFLIGHT_SEED));
+    world.resetWorld(state, createRandom(PREFLIGHT_SEED));
+    const steps = Math.floor(PREFLIGHT_SECONDS / STEP);
+    for (let i = 0; i < steps && !state.over; i += 1) {
+      world.stepWorld(state, autopilotInput(state as never), STEP);
+    }
+    if (state.wave < PREFLIGHT_MIN_WAVE) {
+      problems.push(`pre-flight play: after ${PREFLIGHT_SECONDS}s the autopilot is still on wave ${state.wave} (needs wave ${PREFLIGHT_MIN_WAVE} to prove a wave clears and the next starts)`);
+    }
+    if (state.score <= 0) problems.push('pre-flight play: the autopilot scored 0, so breaking rocks pays nothing');
+  } catch (err) {
+    problems.push(`pre-flight play: the game's world module cannot run headlessly: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return problems;
+}
+
+const preflightProblems = await preflight(here);
+if (preflightProblems.length > 0) {
+  console.error(['main.ts: refusing this entry before writing anything:', ...preflightProblems.map((p) => `  ${p}`)].join('\n'));
+  process.exit(1);
+}
 
 mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
